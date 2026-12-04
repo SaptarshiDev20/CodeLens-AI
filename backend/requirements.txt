@@ -1,0 +1,15 @@
+
+# Web framework and API server
+fastapi
+uvicorn[standard]
+
+# Configuration and request/response validation
+python-dotenv
+pydantic
+
+# Static code quality and security analysis
+ruff
+bandit
+
+# AI
+openai
