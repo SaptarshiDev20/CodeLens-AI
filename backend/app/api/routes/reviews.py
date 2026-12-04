@@ -1,3 +1,5 @@
+import logging
+
 from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException
@@ -10,6 +12,14 @@ from app.schemas.review import (
 
 from app.services.static_analyzer import analyze_python_code
 
+from app.services.ai_review import (
+    review_code_with_ai,
+    AIReviewNotConfigured,
+    AIReviewServiceError
+)
+
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(
     prefix="/reviews",
@@ -26,9 +36,13 @@ def submit_code_for_review(
     request: ReviewRequest
 ):
 
+    # 1. Run static analysis.
+
     try:
 
-        findings = analyze_python_code(request.code)
+        findings = analyze_python_code(
+            request.code
+        )
 
     except RuntimeError as error:
 
@@ -37,15 +51,13 @@ def submit_code_for_review(
             detail=str(error)
         ) from error
 
-    # Check whether Python syntax validation failed.
+    # 2. Check for syntax errors.
 
     syntax_error = any(
         finding.tool == "AST"
         and finding.rule_id == "SYNTAX_ERROR"
         for finding in findings
     )
-
-    # Identify which analysis tools actually ran.
 
     if syntax_error:
 
@@ -58,13 +70,17 @@ def submit_code_for_review(
 
     else:
 
-        tools_used = ["AST", "Ruff", "Bandit"]
+        tools_used = [
+            "AST",
+            "Ruff",
+            "Bandit"
+        ]
 
         message = (
             "Static code analysis completed successfully."
         )
 
-    # Calculate issue counts by severity.
+    # 3. Calculate severity summary.
 
     severity_summary = SeveritySummary(
 
@@ -84,7 +100,52 @@ def submit_code_for_review(
         )
     )
 
-    # Build the final API response.
+    # 4. Run AI review.
+
+    ai_review = None
+
+    try:
+
+        if syntax_error:
+            raise AIReviewServiceError(
+                "AI review skipped because Python syntax is invalid."
+            )
+
+        ai_review = review_code_with_ai(
+            code=request.code,
+            filename=request.filename,
+            static_findings=findings
+        )
+
+        ai_review_status = "completed"
+
+        ai_review_message = (
+            "AI code review completed successfully."
+        )
+
+    except AIReviewNotConfigured:
+
+        ai_review_status = "not_configured"
+
+        ai_review_message = (
+            "Static analysis completed. "
+            "Configure OPENAI_API_KEY to enable AI review."
+        )
+
+    except AIReviewServiceError:
+
+        logger.exception(
+            "AI review failed for submitted code."
+        )
+
+        ai_review_status = "failed"
+
+        ai_review_message = (
+            "AI review could not be completed. "
+            "Static analysis results are still available."
+        )
+
+    # 5. Return the combined report.
 
     return ReviewSubmissionResponse(
 
@@ -106,6 +167,9 @@ def submit_code_for_review(
 
         tools_used=tools_used,
 
-        findings=findings
-    )
+        ai_review_status=ai_review_status,
 
+        ai_review_message=ai_review_message,
+
+        ai_review=ai_review
+    )

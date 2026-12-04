@@ -12,4 +12,4 @@ ruff
 bandit
 
 # AI
-openai
+google-genai

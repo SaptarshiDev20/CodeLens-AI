@@ -69,6 +69,50 @@ class SeveritySummary(BaseModel):
     low: int = Field(default=0, ge=0)
 
 
+class AIReviewFinding(BaseModel):
+    """Represents an issue identified by AI."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    category: Literal[
+        "logic",
+        "correctness",
+        "maintainability",
+        "performance",
+        "readability"
+    ]
+
+    severity: Literal["LOW", "MEDIUM", "HIGH"]
+
+    title: str
+
+    explanation: str
+
+    line: int | None
+
+    suggestion: str
+
+    suggested_code: str | None
+
+
+class AIReviewResult(BaseModel):
+    """Structured AI-generated code review."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    overall_assessment: Literal[
+        "good",
+        "needs_attention",
+        "poor"
+    ]
+
+    summary: str
+
+    strengths: list[str]
+
+    findings: list[AIReviewFinding]
+
+
 class ReviewSubmissionResponse(BaseModel):
     """Defines the complete code review API response."""
 
@@ -93,4 +137,16 @@ class ReviewSubmissionResponse(BaseModel):
     findings: list[AnalysisFinding] = Field(
         default_factory=list
     )
+
+    ai_review_status: Literal[
+        "completed",
+        "not_configured",
+        "failed"
+    ]
+
+    ai_review_message: str
+
+    ai_review: AIReviewResult | None = None
+
+
 
