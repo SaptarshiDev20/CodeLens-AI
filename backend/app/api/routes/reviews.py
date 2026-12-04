@@ -129,7 +129,8 @@ def submit_code_for_review(
 
         ai_review_message = (
             "Static analysis completed. "
-            "Configure OPENAI_API_KEY to enable AI review."
+            "Configure GEMINI_API_KEY and GEMINI_MODEL "
+            "to enable AI review."
         )
 
     except AIReviewServiceError:
@@ -142,7 +143,8 @@ def submit_code_for_review(
 
         ai_review_message = (
             "AI review could not be completed. "
-            "Static analysis results are still available."
+            "Configure GEMINI_API_KEY and GEMINI_MODEL "
+            "to enable AI review."
         )
 
     # 5. Return the combined report.

@@ -60,13 +60,13 @@ def review_code_with_ai(
 
     # 2. Initialize Gemini client.
 
-    client = genai.Client(
-        api_key=api_key,
-        http_options=types.HttpOptions(
-            timeout=120000,
-            retry_options=types.HttpRetryOptions(attempts=3)
-        )
-    )
+    # client = genai.Client(
+    #     api_key=api_key,
+    #     http_options=types.HttpOptions(
+    #         timeout=120000,
+    #         retry_options=types.HttpRetryOptions(attempts=3)
+    #     )
+    # )
 
     # 3. Prepare input data.
 
@@ -132,7 +132,6 @@ def review_code_with_ai(
     executed or applied to the original source.
     """
 
-
     # 5. Send request to Gemini.
 
     try:
@@ -141,20 +140,28 @@ def review_code_with_ai(
             model
         )
 
-        response = client.models.generate_content(
-            model=model,
-            contents=json.dumps(
-                input_data,
-                ensure_ascii=False
-            ),
-            config=types.GenerateContentConfig(
-                system_instruction=instructions,
-                response_mime_type="application/json",
-                response_json_schema=AIReviewResult.model_json_schema(),
-                max_output_tokens=2200,
-                temperature=0.2
+        with genai.Client(
+                api_key=api_key,
+                http_options=types.HttpOptions(
+                    timeout=120000,
+                    retry_options=types.HttpRetryOptions(attempts=3)
+                )
+        ) as client:
+
+            response = client.models.generate_content(
+                model=model,
+                contents=json.dumps(
+                    input_data,
+                    ensure_ascii=False
+                ),
+                config=types.GenerateContentConfig(
+                    system_instruction=instructions,
+                    response_mime_type="application/json",
+                    response_json_schema=AIReviewResult.model_json_schema(),
+                    max_output_tokens=2200,
+                    temperature=0.2
+                )
             )
-        )
 
         logger.info("Gemini response received successfully.")
 
