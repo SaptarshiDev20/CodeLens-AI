@@ -1,32 +1,18 @@
 import json
-import os
+import logging
 
-from pathlib import Path
-
-from dotenv import load_dotenv
 from google import genai
-from google.genai import types, errors
+from google.genai import errors, types
 from pydantic import ValidationError
 
-from app.schemas.review import (
-    AIReviewResult,
-    AnalysisFinding
-)
-
-import logging
+from app.core.config import get_settings
+from app.schemas.review import AIReviewResult, AnalysisFinding
 
 logger = logging.getLogger(__name__)
 
 
-# Load environment variables from backend/.env
-
-BACKEND_DIR = Path(__file__).resolve().parents[2]
-
-load_dotenv(BACKEND_DIR / ".env")
-
-
 class AIReviewNotConfigured(Exception):
-    """Raised when the Gemini API key is missing."""
+    """Raised when the Gemini API key or model is missing."""
 
 
 class AIReviewServiceError(Exception):
@@ -36,17 +22,15 @@ class AIReviewServiceError(Exception):
 def review_code_with_ai(
     code: str,
     filename: str,
-    static_findings: list[AnalysisFinding]
+    static_findings: list[AnalysisFinding],
 ) -> AIReviewResult:
 
-    # 1. Read Gemini configuration.
+    # 1. Read Gemini configuration centrally.
 
-    api_key = os.getenv("GEMINI_API_KEY")
+    settings = get_settings()
 
-    model = os.getenv(
-        "GEMINI_MODEL",
-        ""
-    )
+    api_key = settings.gemini_api_key
+    model = settings.gemini_model
 
     if not api_key:
         raise AIReviewNotConfigured(
@@ -58,17 +42,7 @@ def review_code_with_ai(
             "Gemini model ID is not configured."
         )
 
-    # 2. Initialize Gemini client.
-
-    # client = genai.Client(
-    #     api_key=api_key,
-    #     http_options=types.HttpOptions(
-    #         timeout=120000,
-    #         retry_options=types.HttpRetryOptions(attempts=3)
-    #     )
-    # )
-
-    # 3. Prepare input data.
+    # 2. Prepare input data.
 
     findings_data = [
         finding.model_dump()
@@ -78,10 +52,10 @@ def review_code_with_ai(
     input_data = {
         "filename": filename,
         "source_code": code,
-        "static_analysis_findings": findings_data
+        "static_analysis_findings": findings_data,
     }
 
-    # 4. Define AI instructions.
+    # 3. Define AI instructions.
 
     instructions = """
     You are CodeLens AI, an experienced Python code reviewer.
@@ -132,35 +106,37 @@ def review_code_with_ai(
     executed or applied to the original source.
     """
 
-    # 5. Send request to Gemini.
+    # 4. Send request to Gemini.
 
     try:
         logger.info(
             "Sending AI review request to Gemini. Model: %s",
-            model
+            model,
         )
 
         with genai.Client(
-                api_key=api_key,
-                http_options=types.HttpOptions(
-                    timeout=120000,
-                    retry_options=types.HttpRetryOptions(attempts=3)
-                )
+            api_key=api_key,
+            http_options=types.HttpOptions(
+                timeout=120000,
+                retry_options=types.HttpRetryOptions(attempts=3),
+            ),
         ) as client:
 
             response = client.models.generate_content(
                 model=model,
                 contents=json.dumps(
                     input_data,
-                    ensure_ascii=False
+                    ensure_ascii=False,
                 ),
                 config=types.GenerateContentConfig(
                     system_instruction=instructions,
                     response_mime_type="application/json",
-                    response_json_schema=AIReviewResult.model_json_schema(),
+                    response_json_schema=(
+                        AIReviewResult.model_json_schema()
+                    ),
                     max_output_tokens=2200,
-                    temperature=0.2
-                )
+                    temperature=0.2,
+                ),
             )
 
         logger.info("Gemini response received successfully.")
@@ -180,7 +156,7 @@ def review_code_with_ai(
             "and API configuration."
         ) from error
 
-    # 6. Extract generated response.
+    # 5. Extract generated response.
 
     output_text = response.text
 
@@ -189,7 +165,7 @@ def review_code_with_ai(
             "Gemini returned an empty response."
         )
 
-    # 7. Validate response with Pydantic.
+    # 6. Validate response with Pydantic.
 
     try:
         ai_review = AIReviewResult.model_validate_json(
@@ -202,4 +178,3 @@ def review_code_with_ai(
         ) from error
 
     return ai_review
-

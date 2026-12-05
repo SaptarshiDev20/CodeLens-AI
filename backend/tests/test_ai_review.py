@@ -2,10 +2,8 @@ import json
 from types import SimpleNamespace
 
 import pytest
-
-from app.services import ai_review
 from app.schemas.review import AIReviewResult
-
+from app.services import ai_review
 
 # --------------------------------------------------
 # Helper: Create a valid AI response

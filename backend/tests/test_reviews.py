@@ -1,18 +1,39 @@
+import asyncio
+
 import pytest
-from fastapi.testclient import TestClient
-
-from app.main import app
 from app.api.routes import reviews as review_routes
-
 from app.api.routes.reviews import (
     analyze_python_code,
     review_code_with_ai,
 )
-
+from app.main import app
+from app.middleware.request_size_limit import (
+    MAX_REQUEST_BODY_SIZE,
+    RequestBodyLimitMiddleware,
+)
 from app.schemas.review import AIReviewResult, AnalysisFinding
+from fastapi.testclient import TestClient
 
 
-client = TestClient(app)
+class IsolatedReviewClient:
+    """Give each existing review test request its own test IP."""
+
+    def __init__(self):
+        self.request_number = 0
+
+    def post(self, *args, **kwargs):
+        self.request_number += 1
+
+        test_address = (
+            f"test-client-{self.request_number}",
+            50000,
+        )
+
+        with TestClient(app, client=test_address) as test_client:
+            return test_client.post(*args, **kwargs)
+
+
+client = IsolatedReviewClient()
 
 
 def create_ai_result():
@@ -248,3 +269,70 @@ def test_static_analysis_failure_returns_503(monkeypatch):
     assert response.status_code == 503
     assert response.json()["detail"] == "Static analysis timed out."
 
+
+def test_request_body_over_limit_returns_413():
+    response = client.post(
+        "/api/v1/reviews",
+        content=b"x" * (MAX_REQUEST_BODY_SIZE + 1),
+        headers={"Content-Type": "application/json"},
+    )
+
+    assert response.status_code == 413
+
+    assert response.json() == {
+        "detail": (
+            "Request body too large. "
+            f"Maximum request size is {MAX_REQUEST_BODY_SIZE} bytes."
+        )
+    }
+
+
+def test_streamed_request_body_over_limit_returns_413():
+    async def run_test():
+        chunks = [
+            {
+                "type": "http.request",
+                "body": b"1234567",
+                "more_body": True,
+            },
+            {
+                "type": "http.request",
+                "body": b"89012",
+                "more_body": False,
+            },
+        ]
+
+        sent_messages = []
+
+        async def receive():
+            return chunks.pop(0)
+
+        async def send(message):
+            sent_messages.append(message)
+
+        async def mock_app(_scope, _receive, _send):
+            pytest.fail("Oversized request should not reach FastAPI.")
+
+        middleware = RequestBodyLimitMiddleware(
+            mock_app,
+            max_body_size=10,
+        )
+
+        await middleware(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/api/v1/reviews",
+                "headers": [],
+            },
+            receive,
+            send,
+        )
+
+        assert sent_messages[0]["status"] == 413
+
+        response_body = sent_messages[1]["body"]
+
+        assert b"Request body too large" in response_body
+
+    asyncio.run(run_test())

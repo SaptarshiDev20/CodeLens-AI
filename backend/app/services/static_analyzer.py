@@ -3,13 +3,36 @@ import json
 import subprocess
 import sys
 import tempfile
-
+import threading
 from pathlib import Path
+from typing import BinaryIO, TypedDict, cast
 
 from app.schemas.review import AnalysisFinding, Severity
 
+# --------------------------------------------------
+# 1. Resource protection configuration
+# --------------------------------------------------
 
-# Project-defined severity policy for selected Ruff rules.
+# Maximum number of simultaneous static analysis jobs.
+MAX_CONCURRENT_ANALYSES = 2
+
+_ANALYSIS_SEMAPHORE = threading.BoundedSemaphore(
+    MAX_CONCURRENT_ANALYSES
+)
+
+# Maximum combined stdout and stderr per tool execution.
+MAX_TOOL_OUTPUT_BYTES = 2 * 1024 * 1024
+
+# Read subprocess output in fixed-size chunks.
+OUTPUT_READ_CHUNK_BYTES = 64 * 1024
+
+# Maximum execution time for each analysis tool.
+ANALYSIS_TOOL_TIMEOUT_SECONDS = 10
+
+
+# --------------------------------------------------
+# 2. Severity classification configuration
+# --------------------------------------------------
 
 HIGH_RUFF_RULES = {
     "F821",  # Undefined name
@@ -52,43 +75,251 @@ def normalize_bandit_severity(value: str) -> Severity:
     return "LOW"
 
 
-def run_analysis_tool(
-    command: list[str],
-    working_directory: str,
-    tool_name: str
-):
-    """Execute a static analysis tool and parse its JSON output."""
+# --------------------------------------------------
+# 3. Approved analysis commands
+# --------------------------------------------------
 
-    try:
-        result = subprocess.run(
-            command,
-            cwd=working_directory,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=10,
-            check=False
+ANALYSIS_COMMANDS: dict[str, tuple[str, ...]] = {
+    "Ruff": (
+        sys.executable,
+        "-m",
+        "ruff",
+        "check",
+        "--output-format",
+        "json",
+        "submitted_code.py",
+    ),
+    "Bandit": (
+        sys.executable,
+        "-m",
+        "bandit",
+        "-f",
+        "json",
+        "submitted_code.py",
+    ),
+}
+
+
+# --------------------------------------------------
+# 4. Subprocess output state
+# --------------------------------------------------
+
+class OutputCaptureState(TypedDict):
+    total_bytes: int
+    output_limit_exceeded: bool
+    reader_error: OSError | None
+
+
+# --------------------------------------------------
+# 5. Execute an approved analysis tool
+# --------------------------------------------------
+
+def run_analysis_tool(
+    tool_name: str,
+    working_directory: str,
+):
+    """
+    Run an approved analysis tool with:
+    - Command allowlisting
+    - Execution timeout
+    - Bounded stdout and stderr capture
+    - Controlled error handling
+    """
+
+    # Reject unsupported analysis tools.
+    if tool_name not in ANALYSIS_COMMANDS:
+        raise ValueError(
+            f"Unsupported analysis tool: {tool_name}"
         )
 
-    except subprocess.TimeoutExpired as exc:
-        raise RuntimeError(
-            f"{tool_name} analysis timed out."
-        ) from exc
+    command = list(ANALYSIS_COMMANDS[tool_name])
+
+    # --------------------------------------------------
+    # Start the subprocess
+    # --------------------------------------------------
+
+    try:
+        process = subprocess.Popen(
+            command,
+            cwd=working_directory,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+            shell=False,
+        )
 
     except OSError as exc:
         raise RuntimeError(
             f"{tool_name} could not be started."
         ) from exc
 
-    if result.returncode not in (0, 1):
-        raise RuntimeError(
-            f"{tool_name} analysis failed: "
-            f"{result.stderr.strip() or 'Unknown error'}"
-        )
+    # Popen guarantees these streams exist because PIPE
+    # was explicitly supplied for both.
+    stdout_stream = cast(BinaryIO, process.stdout)
+    stderr_stream = cast(BinaryIO, process.stderr)
+
+    stdout_buffer = bytearray()
+    stderr_buffer = bytearray()
+
+    state: OutputCaptureState = {
+        "total_bytes": 0,
+        "output_limit_exceeded": False,
+        "reader_error": None,
+    }
+
+    output_lock = threading.Lock()
+
+    # --------------------------------------------------
+    # Terminate the subprocess
+    # --------------------------------------------------
+
+    def stop_process() -> None:
+        try:
+            process.kill()
+        except OSError:
+            # The process may already have exited.
+            pass
+
+    # --------------------------------------------------
+    # Capture subprocess output safely
+    # --------------------------------------------------
+
+    def capture_stream(
+        stream: BinaryIO,
+        destination: bytearray,
+    ) -> None:
+
+        try:
+            while True:
+                chunk = stream.read(
+                    OUTPUT_READ_CHUNK_BYTES
+                )
+
+                if not chunk:
+                    break
+
+                with output_lock:
+
+                    remaining = max(
+                        0,
+                        MAX_TOOL_OUTPUT_BYTES
+                        - state["total_bytes"],
+                    )
+
+                    accepted = chunk[:remaining]
+
+                    destination.extend(accepted)
+
+                    state["total_bytes"] += len(accepted)
+
+                    exceeded = len(accepted) < len(chunk)
+
+                    if exceeded:
+                        state["output_limit_exceeded"] = True
+
+                if exceeded:
+                    stop_process()
+
+        except OSError as stream_error:
+
+            with output_lock:
+                state["reader_error"] = stream_error
+
+            stop_process()
+
+    # --------------------------------------------------
+    # Read stdout and stderr simultaneously
+    # --------------------------------------------------
+
+    stdout_thread = threading.Thread(
+        target=capture_stream,
+        args=(stdout_stream, stdout_buffer),
+        daemon=True,
+    )
+
+    stderr_thread = threading.Thread(
+        target=capture_stream,
+        args=(stderr_stream, stderr_buffer),
+        daemon=True,
+    )
+
+    stdout_thread.start()
+    stderr_thread.start()
+
+    # --------------------------------------------------
+    # Wait for subprocess completion
+    # --------------------------------------------------
+
+    timed_out = False
 
     try:
-        return json.loads(result.stdout)
+        process.wait(
+            timeout=ANALYSIS_TOOL_TIMEOUT_SECONDS
+        )
+
+    except subprocess.TimeoutExpired:
+        timed_out = True
+
+        stop_process()
+
+        process.wait()
+
+    finally:
+        stdout_thread.join()
+        stderr_thread.join()
+
+        stdout_stream.close()
+        stderr_stream.close()
+
+    # --------------------------------------------------
+    # Handle subprocess errors
+    # --------------------------------------------------
+
+    if timed_out:
+        raise RuntimeError(
+            f"{tool_name} analysis timed out."
+        )
+
+    if state["reader_error"] is not None:
+        raise RuntimeError(
+            f"{tool_name} output could not be read."
+        ) from state["reader_error"]
+
+    if state["output_limit_exceeded"]:
+        raise RuntimeError(
+            f"{tool_name} exceeded the "
+            f"{MAX_TOOL_OUTPUT_BYTES}-byte output limit."
+        )
+
+    # --------------------------------------------------
+    # Decode subprocess output
+    # --------------------------------------------------
+
+    stderr_text = stderr_buffer.decode(
+        "utf-8",
+        errors="replace",
+    )
+
+    # Ruff and Bandit may return exit code 1 when findings
+    # are detected. This is not necessarily an execution error.
+    if process.returncode not in (0, 1):
+        raise RuntimeError(
+            f"{tool_name} analysis failed: "
+            f"{stderr_text.strip() or 'Unknown error'}"
+        )
+
+    stdout_text = stdout_buffer.decode(
+        "utf-8",
+        errors="replace",
+    )
+
+    # --------------------------------------------------
+    # Parse JSON response
+    # --------------------------------------------------
+
+    try:
+        return json.loads(stdout_text)
 
     except json.JSONDecodeError as exc:
         raise RuntimeError(
@@ -96,14 +327,18 @@ def run_analysis_tool(
         ) from exc
 
 
-def analyze_python_code(
-    code: str
+# --------------------------------------------------
+# 6. Internal Python code analysis
+# --------------------------------------------------
+
+def _analyze_python_code(
+    code: str,
 ) -> list[AnalysisFinding]:
 
     findings: list[AnalysisFinding] = []
 
     # --------------------------------------------------
-    # 1. AST: Check Python syntax
+    # AST: Check Python syntax
     # --------------------------------------------------
 
     try:
@@ -118,7 +353,7 @@ def analyze_python_code(
                 severity="HIGH",
                 message=error.msg,
                 line=error.lineno,
-                column=error.offset
+                column=error.offset,
             )
         )
 
@@ -126,42 +361,33 @@ def analyze_python_code(
         return findings
 
     # --------------------------------------------------
-    # 2. Create temporary source file
+    # Create temporary source file
     # --------------------------------------------------
 
     with tempfile.TemporaryDirectory(
         prefix="codelens_"
     ) as temp_directory:
 
-        file_path = Path(temp_directory) / "submitted_code.py"
+        file_path = (
+            Path(temp_directory) / "submitted_code.py"
+        )
 
         file_path.write_text(
             code,
-            encoding="utf-8"
+            encoding="utf-8",
         )
 
         # --------------------------------------------------
-        # 3. Ruff: Code quality analysis
+        # Ruff: Code quality analysis
         # --------------------------------------------------
 
-        ruff_command = [
-            sys.executable,
-            "-m",
-            "ruff",
-            "check",
-            "--output-format",
-            "json",
-            "submitted_code.py"
-        ]
-
         ruff_results = run_analysis_tool(
-            ruff_command,
+            "Ruff",
             temp_directory,
-            "Ruff"
         )
 
         if not isinstance(ruff_results, list):
-            raise RuntimeError(
+            raise TypeError(
                 "Ruff returned an unexpected response."
             )
 
@@ -178,34 +404,24 @@ def analyze_python_code(
                     severity=classify_ruff_severity(rule_id),
                     message=issue.get(
                         "message",
-                        "Code quality issue detected."
+                        "Code quality issue detected.",
                     ),
                     line=location.get("row"),
-                    column=location.get("column")
+                    column=location.get("column"),
                 )
             )
 
         # --------------------------------------------------
-        # 4. Bandit: Security analysis
+        # Bandit: Security analysis
         # --------------------------------------------------
 
-        bandit_command = [
-            sys.executable,
-            "-m",
-            "bandit",
-            "-f",
-            "json",
-            "submitted_code.py"
-        ]
-
         bandit_results = run_analysis_tool(
-            bandit_command,
+            "Bandit",
             temp_directory,
-            "Bandit"
         )
 
         if not isinstance(bandit_results, dict):
-            raise RuntimeError(
+            raise TypeError(
                 "Bandit returned an unexpected response."
             )
 
@@ -220,35 +436,65 @@ def analyze_python_code(
                     tool="Bandit",
                     rule_id=issue.get(
                         "test_id",
-                        "UNKNOWN"
+                        "UNKNOWN",
                     ),
                     severity=severity,
                     message=issue.get(
                         "issue_text",
-                        "Security issue detected."
+                        "Security issue detected.",
                     ),
                     line=issue.get("line_number"),
-                    column=issue.get("col_offset")
+                    column=issue.get("col_offset"),
                 )
             )
 
     # --------------------------------------------------
-    # 5. Sort findings by severity and source location
+    # Sort findings by severity and source location
     # --------------------------------------------------
 
     severity_order = {
         "HIGH": 0,
         "MEDIUM": 1,
-        "LOW": 2
+        "LOW": 2,
     }
 
     findings.sort(
         key=lambda finding: (
             severity_order[finding.severity],
             finding.line or 0,
-            finding.tool
+            finding.tool,
         )
     )
 
     return findings
 
+
+# --------------------------------------------------
+# 7. Public analysis function with concurrency limit
+# --------------------------------------------------
+
+def analyze_python_code(
+    code: str,
+) -> list[AnalysisFinding]:
+    """
+    Run static analysis with a concurrency limit.
+
+    Reject additional requests when analysis capacity is full.
+    Always release the semaphore after analysis finishes or fails.
+    """
+
+    acquired = _ANALYSIS_SEMAPHORE.acquire(
+        blocking=False
+    )
+
+    if not acquired:
+        raise RuntimeError(
+            "Static analysis capacity is temporarily exhausted. "
+            "Please retry shortly."
+        )
+
+    try:
+        return _analyze_python_code(code)
+
+    finally:
+        _ANALYSIS_SEMAPHORE.release()

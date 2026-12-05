@@ -1,23 +1,15 @@
 import logging
-
 from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException
 
-from app.schemas.review import (
-    ReviewRequest,
-    ReviewSubmissionResponse,
-    SeveritySummary
-)
-
-from app.services.static_analyzer import analyze_python_code
-
+from app.schemas.review import ReviewRequest, ReviewSubmissionResponse, SeveritySummary
 from app.services.ai_review import (
-    review_code_with_ai,
     AIReviewNotConfigured,
-    AIReviewServiceError
+    AIReviewServiceError,
+    review_code_with_ai,
 )
-
+from app.services.static_analyzer import analyze_python_code
 
 logger = logging.getLogger(__name__)
 
